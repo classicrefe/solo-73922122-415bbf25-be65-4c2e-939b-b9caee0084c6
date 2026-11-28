@@ -139,6 +139,36 @@ td.plate-A { color: var(--plate-a); font-weight: 700; }
 td.plate-B { color: var(--plate-b); font-weight: 700; }
 
 table.marks button { padding: 1px 6px; font-size: 12px; margin-right: 4px; }
+table.marks button.active {
+  border-color: var(--accent);
+  background: rgba(91, 140, 255, 0.22);
+  font-weight: 700;
+}
+.role-cell { white-space: nowrap; }
+
+.measure-summary {
+  font-size: 12px;
+  color: var(--dim);
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 5px 8px;
+  margin-bottom: 6px;
+}
+
+table.measure { width: 100%; border-collapse: collapse; font-size: 12px; }
+table.measure th, table.measure td {
+  border: 1px solid var(--border);
+  padding: 3px 5px;
+  text-align: right;
+  white-space: nowrap;
+}
+table.measure th { background: var(--panel2); color: var(--dim); font-weight: 600; }
+table.measure td:first-child { text-align: left; }
+table.measure td:last-child { text-align: left; }
+table.measure td.pos { color: #ff9b6b; font-weight: 700; }
+table.measure td.neg { color: #7db4ff; font-weight: 700; }
+table.measure td.warn { color: var(--error); }
 
 .help { margin-top: 12px; color: var(--dim); font-size: 12px; }
 .help summary { cursor: pointer; }

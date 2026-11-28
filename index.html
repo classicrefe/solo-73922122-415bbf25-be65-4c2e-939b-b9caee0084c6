@@ -42,9 +42,17 @@
         <h2>标记（原片像素坐标，可回原片复查）<span id="markCount">0</span></h2>
         <table class="marks">
           <thead>
-            <tr><th>#</th><th>底片</th><th>x</th><th>y</th><th>宽</th><th>高</th><th>可见</th><th>操作</th></tr>
+            <tr><th>#</th><th>底片</th><th>x</th><th>y</th><th>宽</th><th>高</th><th>可见</th><th>量测角色</th><th>操作</th></tr>
           </thead>
           <tbody id="marksBody"></tbody>
+        </table>
+        <h2>亮斑量测（背景扣除后 B − A）</h2>
+        <div id="measureSummary" class="measure-summary">尚未选择背景框。</div>
+        <table class="measure">
+          <thead>
+            <tr><th>亮斑</th><th>可用像素</th><th>A 亮斑−背景</th><th>B 亮斑−背景</th><th>B − A</th><th>状态</th></tr>
+          </thead>
+          <tbody id="measureBody"></tbody>
         </table>
         <details class="help">
           <summary>操作说明</summary>
@@ -53,7 +61,9 @@
             <li>平移：中键 / 右键拖动，或按住空格 + 左键拖动；滚轮缩放（缩放、平移两图共用）。</li>
             <li>偏移 dx / dy：底片 B 相对 A 的整数像素偏移。改动后标记按原片坐标自动重画，超出重叠区的部分被隐藏，但原坐标仍可在表中查看。</li>
             <li>只在两图重叠区域内交替显示；重叠区外为背景色。</li>
-            <li>读新片期间旧片仍可标记；两张都读好且拖框结束后才切换，切换后清空旧标记；读取失败则保留旧片与标记。</li>
+            <li>读新片期间旧片仍可标记；两张都读好且拖框结束后才切换，切换后清空旧标记与全部量测；读取失败则保留旧片、标记与量测。</li>
+            <li>量测：在标记表选 <b>1 个背景框</b> 和<b>至多 12 个亮斑框</b>。按当前偏移在两张原片上配对取样，只统计两边都在图内且完全不透明（alpha=255）的对应像素，灰度取 RGB 三通道均值。逐框给出 A、B 的亮斑均值减各自背景均值，再给 B − A；无可用像素的亮斑单独提示；背景框被删或无可用像素时撤下全部读数。</li>
+            <li>偏移、选框或底片一变，受影响的读数立即撤下并按新依据重算；计算期间仍可闪视、改偏移、改选，迟到的旧结果不会补回。支持最长边 4096 像素的 PNG。</li>
             <li>样片：B 相对 A 的偏移约为 dx=13, dy=-8，填入即可对齐。</li>
           </ul>
         </details>

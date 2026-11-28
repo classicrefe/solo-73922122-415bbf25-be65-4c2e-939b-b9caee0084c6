@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node tests/geom.test.mjs"
+    "test": "node tests/geom.test.mjs && node tests/measure.test.mjs",
+    "test:e2e": "node tests/e2e.mjs && node tests/e2e_measure.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.65.1",

@@ -9,6 +9,13 @@ import {
   zoomAt,
   fitViewToRect,
 } from './geom.js';
+import {
+  MAX_SPOTS,
+  MAX_SIDE,
+  StaleError,
+  computeMeasurementAsync,
+  fmt,
+} from './measure.js';
 
 // ---------- DOM ----------
 const $ = (id) => document.getElementById(id);
@@ -35,6 +42,8 @@ const btnClearMarks = $('btnClearMarks');
 const marksBody = $('marksBody');
 const markCount = $('markCount');
 const plateNamesEl = $('plateNames');
+const measureBody = $('measureBody');
+const measureSummary = $('measureSummary');
 
 // ---------- 状态 ----------
 const state = {
@@ -49,10 +58,23 @@ const state = {
   marks: [],                    // {id, plate:'A'|'B', x,y,w,h} 原片整数像素
   nextMarkId: 1,
   selectedId: null,
+  bgMarkId: null,               // 背景框标记 id（至多 1 个）
+  spotIds: [],                  // 亮斑框标记 id（至多 MAX_SPOTS 个，有序）
   drag: null,                   // 进行中的拖拽（标记或平移）
   mouse: null,
   spaceDown: false,
 };
+
+// 量测用的原片像素缓存（ImageData），换片时重建
+const dataCache = { imA: null, imB: null };
+// 量测调度：basis 为当前依据的代号，任何依据变化都会 +1，使在途计算作废
+let measureBasis = 0;
+let measureScheduled = false;
+let measurePending = false;   // 忙时依据又变过，结束后需补排
+let measureResult = null;      // 最近一次有效量测结果
+let measureBusy = false;
+const scratchCanvas = document.createElement('canvas');
+const scratchCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
 
 let loadToken = 0;        // 只应用“最后选的一对”
 let pendingPair = null;   // 已就绪、等待拖框结束后切换的新片
@@ -122,7 +144,19 @@ async function decodePng(blob, name) {
     throw new Error(`「${name}」解码失败（文件损坏或不是有效的 PNG）`);
   }
   if (!bmp.width || !bmp.height) throw new Error(`「${name}」尺寸无效`);
+  if (Math.max(bmp.width, bmp.height) > MAX_SIDE) {
+    throw new Error(`「${name}」最长边 ${Math.max(bmp.width, bmp.height)} 像素，超过支持上限 ${MAX_SIDE} 像素`);
+  }
   return bmp;
+}
+
+/** 把底片位图整幅读为 ImageData（量测取样用，含 alpha 通道）。 */
+function buildImageData(bmp) {
+  scratchCanvas.width = bmp.width;
+  scratchCanvas.height = bmp.height;
+  scratchCtx.clearRect(0, 0, bmp.width, bmp.height);
+  scratchCtx.drawImage(bmp, 0, 0);
+  return scratchCtx.getImageData(0, 0, bmp.width, bmp.height);
 }
 
 /** 开始读取一对新片。读取期间旧片与标记保持可用。 */
@@ -165,10 +199,18 @@ function tryApplyPending() {
   state.marks = [];
   state.selectedId = null;
   state.nextMarkId = 1;
+  state.bgMarkId = null;
+  state.spotIds = [];
+  // 换片成功：重建像素缓存，清空选框与全部读数，并使在途量测作废
+  dataCache.imA = buildImageData(p.bmpA);
+  dataCache.imB = buildImageData(p.bmpB);
+  measureBasis += 1;
+  measureResult = null;
   renderMarksTable();
+  renderMeasureTable();
   updatePlateLabels();
   fitView();
-  setStatus(`已切换到新片（${p.labelA} / ${p.labelB}），旧标记已清空。`);
+  setStatus(`已切换到新片（${p.labelA} / ${p.labelB}），旧标记与量测已清空。`);
 }
 
 btnLoad.addEventListener('click', () => {
@@ -212,6 +254,7 @@ function onOffsetChange() {
   dxInput.value = String(nx);
   dyInput.value = String(ny);
   renderMarksTable(); // “可见”列随重叠区变化
+  invalidateMeasure('偏移已变化，旧读数撤下，按新偏移重新取样…');
 }
 dxInput.addEventListener('change', onOffsetChange);
 dyInput.addEventListener('change', onOffsetChange);
@@ -248,8 +291,10 @@ btnFit.addEventListener('click', fitView);
 btnClearMarks.addEventListener('click', () => {
   state.marks = [];
   state.selectedId = null;
+  state.bgMarkId = null;
+  state.spotIds = [];
   renderMarksTable();
-  setStatus('已清空全部标记。');
+  invalidateMeasure('已清空全部标记，量测读数撤下。');
 });
 
 // ---------- 指针交互 ----------
@@ -349,6 +394,95 @@ window.addEventListener('keyup', (e) => {
   }
 });
 
+// ---------- 量测调度 ----------
+function getMark(id) {
+  return state.marks.find((m) => m.id === id) || null;
+}
+
+/** 依据变化：作废旧依据下的在途计算与读数，并按新依据重新调度。 */
+function invalidateMeasure(statusMsg) {
+  measureBasis += 1;
+  measureResult = null;
+  renderMeasureTable();
+  scheduleMeasure();
+  if (statusMsg) setStatus(statusMsg);
+}
+
+function scheduleMeasure() {
+  if (measureBusy) {
+    measurePending = true; // 当前计算结束后按最新依据补排
+    return;
+  }
+  if (measureScheduled) return;
+  measureScheduled = true;
+  setTimeout(runMeasure, 0);
+}
+
+async function runMeasure() {
+  measureScheduled = false;
+  if (!dataCache.imA || !dataCache.imB) return;
+  const basis = measureBasis;
+  const isStale = () => basis !== measureBasis;
+  let bg = state.bgMarkId != null ? getMark(state.bgMarkId) : null;
+  // 背景框已被删除：撤下全部读数并清掉角色
+  if (state.bgMarkId != null && !bg) {
+    state.bgMarkId = null;
+    renderMarksTable();
+    renderMeasureTable();
+    return;
+  }
+  const spots = state.spotIds.map((id) => getMark(id)).filter(Boolean);
+  measureBusy = true;
+  try {
+    const result = await computeMeasurementAsync(
+      dataCache.imA, dataCache.imB, spots, bg, state.dx, state.dy, isStale,
+    );
+    if (isStale()) return; // 迟到的旧结果不得补回
+    measureResult = result;
+    renderMeasureTable();
+  } catch (err) {
+    if (err instanceof StaleError || isStale()) return;
+    setStatus(`量测失败：${err.message}`, true);
+  } finally {
+    measureBusy = false;
+  }
+  // 计算途中依据又变过：按最新依据补排一次
+  if (measurePending) {
+    measurePending = false;
+    scheduleMeasure();
+  }
+}
+
+// ---------- 量测角色选择 ----------
+function toggleBgRole(m) {
+  if (state.bgMarkId === m.id) {
+    state.bgMarkId = null;
+  } else {
+    state.bgMarkId = m.id;
+    // 背景框不能同时是亮斑
+    state.spotIds = state.spotIds.filter((id) => id !== m.id);
+  }
+  renderMarksTable();
+  invalidateMeasure();
+}
+
+function toggleSpotRole(m) {
+  const i = state.spotIds.indexOf(m.id);
+  if (i >= 0) {
+    state.spotIds.splice(i, 1);
+  } else {
+    if (state.spotIds.length >= MAX_SPOTS) {
+      setStatus(`亮斑框至多 ${MAX_SPOTS} 个，请先取消一个再选。`, true);
+      return;
+    }
+    state.spotIds.push(m.id);
+    // 亮斑不能同时是背景
+    if (state.bgMarkId === m.id) state.bgMarkId = null;
+  }
+  renderMarksTable();
+  invalidateMeasure();
+}
+
 // ---------- 标记表 ----------
 function renderMarksTable() {
   const ov = overlapRect(state.imgA, state.imgB, state.dx, state.dy);
@@ -369,6 +503,25 @@ function renderMarksTable() {
       if (text === 'A' || text === 'B') td.className = `plate-${text}`;
       tr.appendChild(td);
     }
+    // 量测角色列
+    const tdRole = document.createElement('td');
+    tdRole.className = 'role-cell';
+    const btnBg = document.createElement('button');
+    const isBg = state.bgMarkId === m.id;
+    btnBg.textContent = isBg ? '★背景' : '背景';
+    btnBg.classList.toggle('active', isBg);
+    btnBg.title = '设为背景框（全表至多 1 个）';
+    btnBg.addEventListener('click', (ev) => { ev.stopPropagation(); toggleBgRole(m); });
+    const btnSpot = document.createElement('button');
+    const isSpot = state.spotIds.includes(m.id);
+    btnSpot.textContent = isSpot ? '★亮斑' : '亮斑';
+    btnSpot.classList.toggle('active', isSpot);
+    btnSpot.title = `设为亮斑框（至多 ${MAX_SPOTS} 个，当前 ${state.spotIds.length}/${MAX_SPOTS}）`;
+    btnSpot.addEventListener('click', (ev) => { ev.stopPropagation(); toggleSpotRole(m); });
+    tdRole.appendChild(btnBg);
+    tdRole.appendChild(btnSpot);
+    tr.appendChild(tdRole);
+    // 操作列
     const tdAct = document.createElement('td');
     const btnLocate = document.createElement('button');
     btnLocate.textContent = '定位';
@@ -380,7 +533,12 @@ function renderMarksTable() {
       ev.stopPropagation();
       state.marks = state.marks.filter((k) => k.id !== m.id);
       if (state.selectedId === m.id) state.selectedId = null;
+      const wasBg = state.bgMarkId === m.id;
+      state.bgMarkId = state.bgMarkId === m.id ? null : state.bgMarkId;
+      state.spotIds = state.spotIds.filter((id) => id !== m.id);
       renderMarksTable();
+      // 删框属于依据变化：撤下受影响读数并按新依据更新
+      invalidateMeasure(wasBg ? '背景框已删除，全部读数撤下。' : undefined);
     });
     tdAct.appendChild(btnLocate);
     tdAct.appendChild(btnDel);
@@ -392,6 +550,72 @@ function renderMarksTable() {
     marksBody.appendChild(tr);
   }
   markCount.textContent = String(state.marks.length);
+}
+
+// ---------- 量测读数表 ----------
+function renderMeasureTable() {
+  measureBody.innerHTML = '';
+  const bg = state.bgMarkId != null ? getMark(state.bgMarkId) : null;
+
+  if (!state.imgA || !state.imgB) {
+    measureSummary.textContent = '尚未载入底片。';
+    return;
+  }
+  if (!bg) {
+    measureSummary.textContent = state.spotIds.length
+      ? `已选 ${state.spotIds.length} 个亮斑框，请再选 1 个背景框。`
+      : '尚未选择背景框。';
+  }
+
+  const r = measureResult;
+  if (bg) {
+    if (!r || !r.background) {
+      measureSummary.textContent = `背景框 #${bg.id}：取样中…（依据变化会立即重算）`;
+    } else {
+      const b = r.background;
+      measureSummary.textContent = b.valid
+        ? `背景框 #${bg.id}：可用对应像素 ${b.n} 个；背景均值 A=${fmt(b.meanA)}，B=${fmt(b.meanB)}（dx=${state.dx}, dy=${state.dy}）`
+        : `背景框 #${bg.id} 无可用像素，已撤下全部读数。`;
+    }
+  }
+
+  for (const spotId of state.spotIds) {
+    const m = getMark(spotId);
+    if (!m) continue;
+    const tr = document.createElement('tr');
+    const row = r ? r.spots.find((s) => s.markId === spotId) : null;
+    const tdName = document.createElement('td');
+    tdName.textContent = `#${m.id}（${m.plate}）`;
+    tr.appendChild(tdName);
+    const tdN = document.createElement('td');
+    const tdVA = document.createElement('td');
+    const tdVB = document.createElement('td');
+    const tdD = document.createElement('td');
+    const tdNote = document.createElement('td');
+    if (!row) {
+      tdN.textContent = '—';
+      tdVA.textContent = '—';
+      tdVB.textContent = '—';
+      tdD.textContent = '—';
+      tdNote.textContent = '计算中…';
+    } else if (!row.valid) {
+      tdN.textContent = String(row.n);
+      tdVA.textContent = '—';
+      tdVB.textContent = '—';
+      tdD.textContent = '—';
+      tdNote.textContent = row.note || '读数已撤下';
+      tdNote.classList.add('warn');
+    } else {
+      tdN.textContent = String(row.n);
+      tdVA.textContent = fmt(row.valueA);
+      tdVB.textContent = fmt(row.valueB);
+      tdD.textContent = fmt(row.diff);
+      tdNote.textContent = '有效';
+      if (Math.abs(row.diff) >= 0.05) tdD.classList.add(row.diff > 0 ? 'pos' : 'neg');
+    }
+    tr.append(tdN, tdVA, tdVB, tdD, tdNote);
+    measureBody.appendChild(tr);
+  }
 }
 
 function locateMark(m) {
@@ -415,6 +639,7 @@ function updatePlateLabels() {
     : '尚未载入底片';
 }
 updatePlateLabels();
+renderMeasureTable();
 
 // ---------- 绘制 ----------
 function drawCenteredText(text) {
@@ -434,14 +659,24 @@ function drawMarks(ov) {
     const sw = (r.x1 - r.x0) * state.scale;
     const sh = (r.y1 - r.y0) * state.scale;
     const selected = m.id === state.selectedId;
-    ctx.strokeStyle = m.plate === 'A' ? '#3fe07a' : '#ffab3d';
-    ctx.lineWidth = selected ? 3 : 1.5;
+    const isBg = state.bgMarkId === m.id;
+    const isSpot = state.spotIds.includes(m.id);
+    if (isBg) {
+      ctx.strokeStyle = '#57e6e6'; // 背景框：青色
+      ctx.setLineDash([7, 5]);
+    } else {
+      ctx.strokeStyle = m.plate === 'A' ? '#3fe07a' : '#ffab3d';
+      if (isSpot) ctx.setLineDash([]);
+    }
+    ctx.lineWidth = selected || isBg || isSpot ? 3 : 1.5;
     ctx.strokeRect(sx, sy, sw, sh);
+    ctx.setLineDash([]);
     ctx.fillStyle = ctx.strokeStyle;
     ctx.font = '12px system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(`#${m.id}${m.plate}`, sx + 2, sy - 2);
+    const roleTag = isBg ? ' 背景' : isSpot ? ' 亮斑' : '';
+    ctx.fillText(`#${m.id}${m.plate}${roleTag}`, sx + 2, sy - 2);
   }
 }
 
